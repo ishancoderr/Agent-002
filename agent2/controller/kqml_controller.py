@@ -1,7 +1,11 @@
 """
 POST /kqml/receive  — handles incoming KQML 'ask' messages from peer agents
-                      (supports bidirectional Agent-1 → Agent-2 queries)
-                      Handles both data slots and geometry slots (scenarios 11-13).
+                      (supports bidirectional Agent-1 → Agent-2 queries,
+                       including geometry-exchange scenarios 9-12 and the
+                       delegated zone test of scenario 20)
+
+Every answer comes from the same SqlWriter fetches the /query path uses —
+this side only answers; it never asks a third agent.
 """
 from __future__ import annotations
 
@@ -13,24 +17,24 @@ from pydantic import BaseModel
 
 from kqml_messaging import MissingSlot, MissingGeometrySlot
 
-from ..retrieval import execute_local_lookup_from_slots
-from ..retrieval.geometry_resolver import resolve_geometries, cities_within_buffer
+from ..retrieval.gap_detector import lookup_for_peer, shapes_for_peer
+from ..retrieval.spatial_compute import zone_for_peer
 
 log = logging.getLogger("agent2.controller.kqml")
 router = APIRouter()
 
-SEPARATOR = "─" * 60
+SEPARATOR = "_" * 60
 
 
 class KQMLMessage(BaseModel):
-    sender: str
-    receiver: str
-    reply_with: Optional[str] = None
+    sender:      str
+    receiver:    str
+    reply_with:  Optional[str] = None
     in_reply_to: Optional[str] = None
-    language: str = "GeoKQML"
-    encoding: str = "JSON"
-    ontology: str = "geo-missingness-v2"
-    content: Dict[str, Any]
+    language:    str = "GeoKQML"
+    encoding:    str = "JSON"
+    ontology:    str = "geo-missingness-v2"
+    content:     Dict[str, Any]
 
 
 @router.post("/kqml/receive")
@@ -40,19 +44,23 @@ def receive_kqml(msg: KQMLMessage):
     log.info("       Incoming KQML request received by Agent 2")
     log.info(SEPARATOR)
     log.info("KQML   │ From: %s  req=%s", msg.sender, msg.reply_with)
-    log.info("       │ Missing slots    : %d", len(msg.content.get("missing_slots", [])))
-    log.info("       │ Missing geometries: %d", len(msg.content.get("missing_geometries", [])))
+
+    raw_data_slots     = msg.content.get("missing_slots", [])
+    raw_geometry_slots = msg.content.get("missing_geometries", [])
+
+    log.info("       │ Data slots: %d  Geometry slots: %d",
+             len(raw_data_slots), len(raw_geometry_slots))
 
     # ── Data slots ────────────────────────────────────────────────────────────
-    found_slots   = []
-    missing_slots = []
+    found_slots:   List[Dict] = []
+    missing_slots: List[Dict] = []
 
-    for i, slot_raw in enumerate(msg.content.get("missing_slots", []), 1):
+    for i, slot_raw in enumerate(raw_data_slots, 1):
         slot = MissingSlot(**slot_raw)
         log.info("       │ Data slot %d: spatial=%s  temporal=%s  attrs=%s",
                  i, slot.spatial, slot.temporal, slot.attributes)
 
-        result = execute_local_lookup_from_slots(slot)
+        result = lookup_for_peer(slot)
         log.info("       │   → found=%d  missing=%s",
                  len(result["found"]), result["missing"] or "none")
 
@@ -78,53 +86,35 @@ def receive_kqml(msg: KQMLMessage):
                 "entity_type": slot.entity_type,
             })
 
-    # ── Geometry slots (scenarios 11-13) ─────────────────────────────────────
-    found_geometries   = []
-    missing_geometries = []
+    # ── Geometry slots (scenarios 9-12) ───────────────────────────────────────
+    found_geometries:   List[Dict] = []
+    missing_geometries: List[Dict] = []
 
-    raw_geom_requests = msg.content.get("missing_geometries", [])
-    if raw_geom_requests:
-        geom_requests = [MissingGeometrySlot(**g) for g in raw_geom_requests]
-        found_geom, missing_geom = resolve_geometries(geom_requests)
+    if raw_geometry_slots:
+        geo_slot_objs = [MissingGeometrySlot(**g) for g in raw_geometry_slots]
+        found_geometries, missing_geometries = shapes_for_peer(geo_slot_objs)
 
-        found_geometries = [
-            {
-                "spatial_entity": fg.spatial_entity,
-                "entity_type":    fg.entity_type,
-                "geometry":       fg.geometry,
-                "srid":           fg.srid,
-            }
-            for fg in found_geom
-        ]
-        missing_geometries = [
-            {"spatial_entity": mg.spatial_entity, "entity_type": mg.entity_type}
-            for mg in missing_geom
-        ]
-
-    # ── Spatial query (Scenario 21: buffer-and-test) ──────────────────────────
+    # ── Spatial query (Scenario 20: delegated zone test) ──────────────────────
     # The peer sends a constructed shape because the targets that satisfy it
     # cannot be named in advance; test it against our OWN catalogue rather than
     # looking anything up by name.
     raw_spatial_query = msg.content.get("spatial_query")
     if raw_spatial_query:
-        wkt     = raw_spatial_query.get("geometry", "")
-        srid    = raw_spatial_query.get("srid", 4326)
-        exclude = raw_spatial_query.get("exclude", [])
-        target  = raw_spatial_query.get("target_entity", "city")
+        wkt      = raw_spatial_query.get("geometry", "")
+        srid     = raw_spatial_query.get("srid", 4326)
+        exclude  = raw_spatial_query.get("exclude", [])
+        target   = raw_spatial_query.get("target_entity", "city")
         log.info("       │ Spatial query: topic=%s target=%s exclude=%d",
                  raw_spatial_query.get("topic"), target, len(exclude))
         if target == "city":
-            city_matches = cities_within_buffer(wkt, srid, exclude)
-            found_geometries.extend({
-                "spatial_entity": fg.spatial_entity,
-                "entity_type":    fg.entity_type,
-                "geometry":       fg.geometry,
-                "srid":           fg.srid,
-            } for fg in city_matches)
+            city_matches = zone_for_peer(wkt, srid, exclude)
+            found_geometries.extend(city_matches)
             log.info("       │ Spatial query matches in our catalogue: %d", len(city_matches))
 
-    log.info("KQML   │ Reply: found_slots=%d  missing_slots=%d  found_geom=%d  missing_geom=%d",
-             len(found_slots), len(missing_slots), len(found_geometries), len(missing_geometries))
+    log.info("KQML   │ Reply: found_slots=%d  missing_slots=%d  "
+             "found_geometries=%d  missing_geometries=%d",
+             len(found_slots), len(missing_slots),
+             len(found_geometries), len(missing_geometries))
     log.info(SEPARATOR)
 
     return {
