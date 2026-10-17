@@ -11,6 +11,7 @@ import logging
 from fastapi import FastAPI
 
 from .controller import query_router, kqml_router
+from .messaging.agent_registry import AGENT_NAME
 
 logging.basicConfig(
     level=logging.INFO,
@@ -20,29 +21,10 @@ logging.basicConfig(
 
 log = logging.getLogger("agent2")
 
-app = FastAPI(title="Agent 2 – Geospatial Missing Data", version="1.0.0")
+app = FastAPI(title=f"{AGENT_NAME} – Geospatial Missing Data", version="1.0.0")
 
 app.include_router(query_router)
 app.include_router(kqml_router)
-
-
-_LINE = "_" * 60
-
-
-@app.middleware("http")
-async def log_request_start(request, call_next):
-    if request.method == "POST":
-        if request.url.path == "/query":
-            log.info(_LINE)
-            log.info("                        START")
-            log.info("          New user query received by Agent 2")
-            log.info(_LINE)
-        elif request.url.path == "/kqml/receive":
-            log.info(_LINE)
-            log.info("                        START")
-            log.info("        Incoming KQML request received by Agent 2")
-            log.info(_LINE)
-    return await call_next(request)
 
 # The minimum version of the shared KQML library this agent's code needs.
 # Raise it whenever this agent starts using something the library only gained

@@ -1,0 +1,116 @@
+# System-wide settings — the decisions that belong to no single entity type or
+# attribute table. Code reads every value here through agent2/settings.py; none
+# of them is written as a literal in Python. Prompts use them through
+# ${placeholders} (see agent2/settings.py: render()), so a prompt can never drift
+# from the value the code uses.
+
+version: 1
+
+# ── Domain ───────────────────────────────────────────────────────────────────
+
+# The region the data covers, as an adjective in prompt text ("German federal
+# states"). Prompts write ${region_adjective}.
+region_adjective: German
+
+# Distance assumed when a distance or buffer question names none ("cities close
+# to Stuttgart"). Prompts write ${default_distance_km}.
+default_distance_km: 100
+
+# The relationship kinds each relationship category may produce. The first one
+# listed is used when the extracted kind does not fit the category. Prompts
+# write ${relationship_kinds} for the full list.
+relationship_kinds:
+  SPATIAL_ADJACENCY: [adjacency]
+  SPATIAL_DIRECTION: [north_of, south_of, east_of, west_of]
+  SPATIAL_DISTANCE:  [distance]
+
+# Relationship kinds measured from any named place, not only a candidate — a
+# distance can be "within 100 km of Dortmund", a city. Their references are
+# typed with entities.yaml's unlisted_name_default when not in a closed list.
+place_reference_kinds: [distance]
+
+# How the relationship step names each kind to the SQL writer, in the neutral
+# question "Which of the candidate <type> <wording> <references>?". {km} is the
+# distance; `direction` covers every kind in direction_sectors, with {direction}
+# the kind's name without "_of".
+relationship_wording:
+  adjacency: border
+  distance:  lie within {km} km of
+  direction: lie {direction} of
+
+# Compass sectors for the direction kinds, in degrees clockwise from north,
+# measured as the bearing from the reference's centroid to the candidate's
+# (Scenario 18). A sector whose start is larger than its end wraps through 0.
+# Bound into SQL as :az_start / :az_end (settings.sector_bounds()).
+direction_sectors:
+  north_of: [315, 45]
+  east_of:  [45, 135]
+  south_of: [135, 225]
+  west_of:  [225, 315]
+
+# "Which cities lie north of Bayern?" — cities searched for in a direction lie
+# in a wedge from the place's centre (the sector above), reaching this far
+# unless the question names a distance ("within 40 km east of Kassel").
+direction_search_radius_km: 1000
+
+# The operations a SPATIAL_OPERATION may name, and the PostGIS function each
+# combine operation uses (BufferWithin is a zone test, not a combine). Prompts
+# write ${operation_names} for the list.
+operations:
+  Union:         ST_Union
+  Intersection:  ST_Intersection
+  Difference:    ST_Difference
+  SymDifference: ST_SymDifference
+  BufferWithin:  null
+
+# ── Totals ───────────────────────────────────────────────────────────────────
+
+# When a combined total cannot be made for a year asked about (one place has no
+# value), the agent looks this many years either side for years where every
+# place has a value, and names them: "a full total is available for 2016-2019".
+total_hint_window_years: 5
+
+# Operations whose new shape may also be asked for data ("merge Hessen and
+# Thüringen into one shape and give me its population for 2017"): the shape is
+# returned with the places' values combined. Only an operation whose area holds
+# exactly the places' combined values fits — a union does; an intersection or a
+# difference does not, so their data is never guessed from state totals.
+data_operations: [Union]
+
+# ── Language models ─────────────────────────────────────────────────────────
+
+# The models a question can be answered with — all three LLM calls (classify,
+# extract, SQL) use the one chosen. The front end lists them (GET /llms); a
+# /query request picks one with "llm"; without it, `default` is used (or
+# LLM_DEFAULT from .env). A model is offered only when its provider's
+# credentials are in .env:
+#   openai      OPENAI_API_KEY
+#   anthropic   ANTHROPIC_API_KEY
+#   openweight  QWEN_HOST + QWEN_API_KEY — the openweight-llm service
+#               (Qwen3-8B with and without the QLoRA adapter; `path` is its endpoint)
+# Anthropic models think before they answer; `effort` sets how much, and
+# `fallbacks: default` lets the API answer with another Claude model if the
+# chosen one declines (the response then names the model that answered).
+# OpenAI models are asked for JSON with response_format; `json_mode: false`
+# leaves it out for a model that doesn't support it (the original GPT-4) —
+# the prompts ask for JSON only either way.
+llm:
+  default: gpt-4o-mini
+  models:
+    gpt-4o-mini:   {label: "GPT-4o mini",                   provider: openai,     model: gpt-4o-mini}
+    gpt-4:         {label: "GPT-4",                         provider: openai,     model: gpt-4, json_mode: false}
+    gpt-4o:        {label: "GPT-4o",                        provider: openai,     model: gpt-4o}
+    claude-haiku:  {label: "Claude Haiku 5.5",              provider: anthropic,  model: claude-haiku-5-5, effort: low}
+    claude-opus:   {label: "Claude Opus 5.5",               provider: anthropic,  model: claude-opus-5-5,  effort: low, fallbacks: default}
+    qwen3-8b:      {label: "Qwen3-8B (base)",               provider: openweight, path: /openWeightllm/qwen8B}
+    qwen3-8b-lora: {label: "Qwen3-8B + QLoRA (fine-tuned)", provider: openweight, path: /openWeightllm/qwen8B/lora-finetune}
+  # A self-hosted model answers one request at a time; allow for queueing.
+  openweight_timeout_s: 300
+
+# ── Runtime ──────────────────────────────────────────────────────────────────
+
+runtime:
+  # How many times a KQML ask to the peer is tried before its gap stays open.
+  peer_retries: 3
+  # HTTP timeouts for one KQML exchange, in seconds.
+  peer_timeout_s: {connect: 3.0, read: 15.0, write: 5.0, pool: 3.0}

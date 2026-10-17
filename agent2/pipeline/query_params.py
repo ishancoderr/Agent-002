@@ -15,26 +15,26 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
-# The eight categories a query can be classified into. Seven are answerable
-# and map onto the document's scenarios; UNRELATED is the refusal.
-VALID_QUERY_TYPES = {
-    "DIRECT_LOOKUP", "SPATIAL_ADJACENCY", "SPATIAL_DIRECTION", "SPATIAL_DISTANCE",
-    "GEOMETRY_LOOKUP", "SPATIAL_OPERATION", "SPATIAL_RELATIONSHIP_BUFFER", "UNRELATED",
-}
-
-# The three verdict relationships share one extraction template and one output
-# shape (a spatial_relationship object).
-RELATIONSHIP_TYPES = {"SPATIAL_ADJACENCY", "SPATIAL_DIRECTION", "SPATIAL_DISTANCE"}
-
-# The four ways to combine two shapes, plus the named-target buffer test — see
-# config/prompts/spatial_operation.yaml's own comment for why there are
-# exactly five. Not sourced from config/schema: unlike VALID_ATTRS and
-# VALID_ENTITY_TYPES below, no config file declares this as structured data
-# (spatial_operation.yaml only mentions each name inside prose), so there is
-# nothing here to deduplicate against.
-VALID_OPERATIONS = {"Union", "Intersection", "Difference", "SymDifference", "BufferWithin"}
+from ..settings import OPERATIONS, RELATIONSHIP_KINDS
 
 _SCHEMA_DIR = Path(__file__).resolve().parent.parent.parent / "config" / "schema"
+_PROMPTS_DIR = _SCHEMA_DIR.parent / "prompts"
+
+# The categories a query can be classified into — the names classify.yaml's
+# own `categories:` list defines ("DIRECT_LOOKUP: asks for ..."), so the
+# classifier prompt and this check can never disagree. UNRELATED is the refusal.
+VALID_QUERY_TYPES = {
+    entry.split(":", 1)[0].strip()
+    for entry in yaml.safe_load((_PROMPTS_DIR / "classify.yaml").read_text(encoding="utf-8"))["categories"]
+}
+
+# The verdict relationships, which share one extraction template and one output
+# shape (a spatial_relationship object) — config/settings.yaml relationship_kinds.
+RELATIONSHIP_TYPES = set(RELATIONSHIP_KINDS)
+
+# The four ways to combine two shapes, plus the named-target buffer test —
+# config/settings.yaml `operations` (see spatial_operation.yaml for why five).
+VALID_OPERATIONS = set(OPERATIONS)
 
 # Every attribute column declared across every table in attributes.yaml — a
 # query's extracted attribute names are checked against this, not a
@@ -44,6 +44,12 @@ _ATTRIBUTE_TABLES = yaml.safe_load(
     (_SCHEMA_DIR / "attributes.yaml").read_text(encoding="utf-8")
 )["attribute_tables"]
 VALID_ATTRS = {column for table in _ATTRIBUTE_TABLES for column in table["columns"]}
+# How each attribute combines across places (attributes.yaml `aggregate:`);
+# an attribute without one is never totalled.
+ATTRIBUTE_AGGREGATE: Dict[str, str] = {
+    column: spec["aggregate"]
+    for table in _ATTRIBUTE_TABLES for column, spec in table["columns"].items() if spec.get("aggregate")
+}
 
 # Every enabled entity type declared in entities.yaml — same reasoning: this
 # used to be a hardcoded {"city", "state"} that entities.yaml's own "adding
@@ -51,6 +57,10 @@ VALID_ATTRS = {column for table in _ATTRIBUTE_TABLES for column in table["column
 _ENTITIES_DOC = yaml.safe_load((_SCHEMA_DIR / "entities.yaml").read_text(encoding="utf-8"))
 _ENTITIES = _ENTITIES_DOC["entities"]
 VALID_ENTITY_TYPES = {name for name, spec in _ENTITIES.items() if spec.get("enabled", True)}
+
+# The coordinate system each type's shape column is stored in (entities.yaml
+# `srid`) — used when a shape or a zone arrives without one.
+ENTITY_SRID: Dict[str, int] = {name: int(_ENTITIES[name]["srid"]) for name in VALID_ENTITY_TYPES}
 
 # The entity type assumed whenever a query doesn't determine one of its own —
 # entities.yaml's own `ambiguous_name_default` (the same value gazetteer.py
@@ -61,6 +71,29 @@ VALID_ENTITY_TYPES = {name for name, spec in _ENTITIES.items() if spec.get("enab
 # agent2/retrieval/gap_detector.py falls back to this exact same config value
 # instead of a Python literal, for the same reason gazetteer.py does.
 DEFAULT_ENTITY_TYPE = _ENTITIES_DOC.get("ambiguous_name_default")
+
+# The type an unlisted name (one in no closed list) is read as when the query
+# doesn't say — entities.yaml's `unlisted_name_default`. Replaces the
+# "anything that isn't a state is a city" literals.
+UNLISTED_NAME_DEFAULT = _ENTITIES_DOC.get("unlisted_name_default")
+if UNLISTED_NAME_DEFAULT not in VALID_ENTITY_TYPES:
+    raise ValueError(f"entities.yaml: unlisted_name_default {UNLISTED_NAME_DEFAULT!r} is not an enabled entity type")
+
+# Entity types whose members can be searched for inside a zone ("which cities
+# lie within 30 km of X / inside the merged area of X and Y"), in entities.yaml
+# order — every enabled type marked `zone_search: true`. The parser accepts
+# only these as a search target, and the first one is the target when a zone
+# question names none.
+ZONE_SEARCH_TYPES: List[str] = [name for name, spec in _ENTITIES.items()
+                                if spec.get("enabled", True) and spec.get("zone_search")]
+DEFAULT_ZONE_TARGET: Optional[str] = ZONE_SEARCH_TYPES[0] if ZONE_SEARCH_TYPES else None
+
+
+def entity_label(entity_type: str, plural: bool = True) -> str:
+    """The wording entities.yaml gives a type ("cities", "city") — for log
+    lines and generated questions, so no message spells out a type itself."""
+    spec = _ENTITIES[entity_type]
+    return spec["label_plural"] if plural else spec["label"]
 
 
 def default_attribute_for(entity_type: str) -> str:
@@ -149,30 +182,36 @@ class QueryParams:
     # Set only when the question named a subject, i.e. asked for a yes/no about
     # one pair. None means either the question asked for the set, not a
     # verdict, or the subject/reference has no geometry anywhere and the
-    # relationship genuinely could not be tested - see unknown_states.
+    # relationship genuinely could not be tested - see unknown_places.
     verdict: Optional[bool] = None
-    # States a relationship query (adjacency/direction/distance) could not
+    # Candidates a relationship query (adjacency/direction/distance) could not
     # test at all, because no geometry for them exists at either agent. Kept
-    # separate from the qualifying set in `spatial`: a state absent from the
-    # result because it doesn't qualify is a different fact from a state
+    # separate from the qualifying set in `spatial`: a candidate absent from
+    # the result because it doesn't qualify is a different fact from one
     # absent because it could never be checked.
-    unknown_states: List[str] = field(default_factory=list)
+    unknown_places: List[str] = field(default_factory=list)
     raw_query: str = ""
     # GEOMETRY_LOOKUP only
     entities: Optional[List[Dict[str, str]]] = None
     # SPATIAL_OPERATION / SPATIAL_RELATIONSHIP_BUFFER
     distance_km: Optional[float] = None
     target_entity: Optional[str] = None
+    # SPATIAL_RELATIONSHIP_BUFFER: search a compass direction of the place
+    # instead of a distance around it ("cities north of Bayern")
+    direction: Optional[str] = None
     # SPATIAL_OPERATION only
     operation: Optional[str] = None
+    # Combine the places' values ("sum") — DIRECT_LOOKUP "combined population of
+    # X and Y", and SPATIAL_OPERATION asking for the merged area's data (result/totals.py)
+    aggregate: Optional[str] = None
     entity_type: Optional[str] = None
     # Step-by-step trace, for evaluation logging — see metrics_logger.py
     classify_tokens: int = 0
     extract_tokens: int = 0
     extracted_data: Dict[str, Any] = field(default_factory=dict)
     # The actual model each stage used for this request — QueryClassifier.model
-    # / QueryExtractor.model, which is CLASSIFY_MODEL/EXTRACT_MODEL (the env
-    # default) unless this request passed its own `model` override. Carried
+    # / QueryExtractor.model: the model id the request chose (agent2/llm), or
+    # the default (LLM_DEFAULT, config/settings.yaml llm.default). Carried
     # through so evaluation logging reports what really ran, not a guess.
     classify_model: str = ""
     extract_model: str = ""

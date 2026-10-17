@@ -105,9 +105,14 @@ Open agent2\.env and make sure these values are set:
     DB_PASS=your_postgres_password
     DB_NAME=agent_2_db
 
-    AGENT1_URL=http://localhost:8000
+    AGENT_NAME=Agent-2
+    PEER_AGENTS=Agent-1=http://localhost:8000
 
     OPENAI_API_KEY=sk-proj-...
+
+AGENT_NAME is who this agent is; PEER_AGENTS lists the
+agents it may ask (name=url, comma-separated). Both are
+required — the agent will not start without them.
 
 Save the file after editing.
 
@@ -228,6 +233,10 @@ Fix     : Connect to agent_2_db and run:
 Problem : Agent 1 unreachable during KQML ask
 Fix     : Confirm Agent 1 is running:
               curl http://localhost:8000/health
-          Check AGENT1_URL in agent2\.env.
+          Check PEER_AGENTS in agent2\.env.
+
+Problem : RuntimeError: AGENT_NAME is not set
+Fix     : Add AGENT_NAME=Agent-2 and PEER_AGENTS=... to
+          agent2\.env (see STEP 5).
 
 ====================================================
