@@ -219,3 +219,6 @@ __marimo__/
 
 # Claude Code
 .claude/
+
+# Workbench accounts (bcrypt hashes) — see config/users.example.yaml
+config/users.yaml
