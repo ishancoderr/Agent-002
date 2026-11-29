@@ -28,7 +28,12 @@ the system:
 4. **Looks up** local data — via SQL the LLM writes and a validator checks, not
    hand-written SQL — and classifies every missing cell as one of three gap types
 5. **Asks** the peer agent over KQML to fill those gaps
-6. **Merges** the combined result and returns it
+6. **Merges** the combined result, adds totals across places where the question asks for
+   them, and returns it
+
+All three LLM calls (classify, extract, SQL) run on one model chosen per request: GPT-4o
+mini by default, with other GPT-4 models, Claude, and a self-hosted Qwen3-8B (with or
+without a QLoRA adapter) also available. See [Choosing the language model](#2-configure-environment-agent2env).
 
 ---
 
@@ -43,10 +48,10 @@ controller/query_controller.py  ← orchestrates every step, logs each one
        │  STEP 1 ── pipeline/pipeline_main.py's run()
        │              CleanQuery         rewrites names to their DB spelling
        │                │
-       │                ▼  gpt-4o-mini (config/prompts/classify.yaml)
+       │                ▼  chosen LLM (config/prompts/classify.yaml)
        │              QueryClassifier    → query_type = "DIRECT_LOOKUP"
        │                │
-       │                ▼  gpt-4o-mini (config/prompts/direct_lookup.yaml)
+       │                ▼  chosen LLM (config/prompts/direct_lookup.yaml)
        │              QueryExtractor     → {spatial: ["Hessen"], temporal: [2022..2025],
        │                                     attributes: ["population"], entity_type: "state"}
        │                │
@@ -77,17 +82,33 @@ controller/query_controller.py  ← orchestrates every step, logs each one
        │              │    AskMessage → POST http://<peer>/kqml/receive
        │              │    Peer replies with a TellMessage; retried up to 3× on failure
        │              │
-       │              └─ result/merger.py's merge_results()
-       │                   this agent's DataRecords + the peer's flat dicts, merged and
-       │                   sorted by (entity, year), each row tagged with its source
+       │              ├─ result/merger.py's merge_results()
+       │              │    this agent's DataRecords + the peer's flat dicts, merged and
+       │              │    sorted by (entity, year), each row tagged with its source
+       │              │
+       │              └─ result/totals.py's year_totals()   (combined questions only)
+       │                   "combined population of Hessen and Thüringen": a total per
+       │                   (year, attribute), made only when every place has a value
        │
        ▼
 QueryResponse
-  .status  = "complete" | "partial-complete" | "not-found"
+  .status  = "complete" | "partial-complete" | "not-found" | "rejected"
   .query   = {type, spatial, temporal, attributes, entity_type}
   .data    = {complete: [...], partial: [...], missing: [...]}
+  .totals  = [{year, attribute, aggregate, total, missing}, ...]   (combined questions)
+  .llm     = {id, label}                                           the model that answered
   .provenance = {kqml_turns, records_local, records_peer, records_from_both, ...}
+  .trace   = {...}                                                 only with "trace": true
 ```
+
+**Totals.** A total is never made from part of the data. If one place has no value for a
+year, that year gets no total, the values that do exist are still returned, and the missing
+places are named. The agent then looks up to `total_hint_window_years` years either side and
+names the years where a full total *is* possible. Which columns may be combined, and how, is
+set by `aggregate:` in `attributes.yaml` (a count adds up; a rate would not). A `Union`
+operation can also carry data ("merge Hessen and Thüringen into one shape and give me its
+population for 2017"). Intersections and differences never do, because their area doesn't
+hold the places' combined values.
 
 `GEOMETRY_LOOKUP` and `SPATIAL_OPERATION` (shape combination — union, intersection,
 difference, symmetric difference) and `SPATIAL_RELATIONSHIP_BUFFER` (an open-ended "which
@@ -109,8 +130,14 @@ Agent-002/
 ├── requirements.txt
 ├── README.md                        ← this file
 ├── EXTENDING.md                     ← how to add/remove entities, edit prompts
+├── SETUP.txt                        ← step-by-step Windows setup guide
+├── Dockerfile                       ← image for the kqml-deploy docker-compose setup
+├── .dockerignore
 │
 ├── config/
+│   ├── settings.yaml                ← system-wide settings: LLM models, login, logs,
+│   │                                  evaluator, direction sectors, operations, timeouts
+│   ├── users.example.yaml           ← format of config/users.yaml (login accounts, git-ignored)
 │   ├── schema/
 │   │   ├── entities.yaml            ← every entity type: table, columns, geometry kind
 │   │   ├── attributes.yaml          ← every attribute table hanging off an entity
@@ -127,12 +154,25 @@ Agent-002/
 │
 └── agent2/
     ├── main.py                      ← FastAPI app + startup kqml-messaging version check
+    ├── settings.py                  ← reads config/settings.yaml; fills ${placeholders} in prompts
     ├── database.py                  ← SQLAlchemy engine + SessionLocal
-    ├── .env                         ← DB credentials, AGENT_NAME, PEER_AGENTS, OPENAI_API_KEY, models
+    ├── .env.example                 ← copy to .env: DB, agent names, secrets, LLM keys
     │
     ├── controller/
-    │   ├── query_controller.py      ← POST /query   GET /health
+    │   ├── query_controller.py      ← POST /query   GET /llms   GET /health
     │   └── kqml_controller.py       ← POST /kqml/receive (answering a peer's ask)
+    │
+    ├── auth/                        ← login for the workbench and the API
+    │   ├── routes.py                ← POST /auth/login, /auth/logout   GET /auth/me
+    │   ├── session.py               ← signed JWT session cookie; require_user, require_agent_key
+    │   ├── users.py                 ← config/users.yaml accounts (bcrypt), lockout
+    │   └── __main__.py              ← python -m agent2.auth add-user / list-users / remove-user
+    │
+    ├── llm/                         ← one interface over every model in settings.yaml llm.models
+    │   ├── __init__.py              ← using(model) for a request; complete(); which models are available
+    │   ├── openai_provider.py
+    │   ├── anthropic_provider.py
+    │   └── openweight_provider.py   ← Qwen3-8B (base / QLoRA) on the openweight-llm service
     │
     ├── pipeline/                    ← natural language → QueryParams
     │   ├── pipeline_main.py         ← run(): the one function query_controller.py calls
@@ -156,10 +196,14 @@ Agent-002/
     │   └── peer_client.py           ← builds and sends every KQML message this agent asks with
     │
     ├── result/
-    │   └── merger.py                ← combine this agent's + the peer's records, sorted
+    │   ├── merger.py                ← combine this agent's + the peer's records, sorted
+    │   └── totals.py                ← totals across places, only where every place has a value
     │
     └── evaluation/
-        └── metrics_logger.py        ← writes logs/evaluation_metrics.log (full ask/tell trace per request)
+        ├── metrics_logger.py        ← writes logs/evaluation_metrics.log (full ask/tell trace per request)
+        ├── log_files.py             ← daily log files, deleted after logs.keep_days
+        ├── trace.py                 ← per-request record of LLM calls, tokens, SQL attempts, KQML
+        └── evaluator_launcher.py    ← GET /evaluator/status   POST /evaluator/start
 ```
 
 The shared package **`kqml-messaging`** (a separate repo,
@@ -183,7 +227,11 @@ entity-type/attribute sets), `agent2/pipeline/gazetteer.py` (to recognize names 
 query), `agent2/retrieval/sql_writer.py` (to build the SQL allowlist and the schema
 description the LLM is shown), and `agent2/pipeline/prompt_loader.py` (to generate the
 prompt text). Adding a new entity or attribute table is a YAML edit plus a database
-migration — see `EXTENDING.md`.
+migration — see `EXTENDING.md`. Everything that belongs to no one entity, such as the
+compass sectors for "north of", the default distance, the PostGIS function for each
+operation, the LLM models, login, logs and peer timeouts, lives in `config/settings.yaml`
+and is read through `agent2/settings.py`. Prompts refer to these values as
+`${placeholders}`, so the prompt text can't drift from what the code uses.
 
 ---
 
@@ -250,8 +298,11 @@ to change when a new entity type is added on either side.
 ## Prerequisites
 
 - Python 3.10+
+- Git (`requirements.txt` installs `kqml-messaging` from GitHub)
 - PostgreSQL 14+ with the **PostGIS** extension
-- An OpenAI API key
+- Credentials for at least one language model: an OpenAI API key (for the default
+  `gpt-4o-mini`), an Anthropic API key, or access to the openweight-llm service
+- The peer agent (**Agent-001**) running, for questions this agent can't fully answer alone
 
 ---
 
@@ -269,6 +320,8 @@ Then run whatever `entities.yaml`/`attributes.yaml` describe against it (see
 `EXTENDING.md` §1 for the table-creation pattern used for every entity in this system).
 
 ### 2. Configure environment (`agent2/.env`)
+
+Copy `agent2/.env.example` to `agent2/.env` and fill it in:
 
 ```env
 DB_HOST=localhost
@@ -315,9 +368,20 @@ To add a third or fourth agent later, add it to `PEER_AGENTS`
 ### 3. Install dependencies and run
 
 ```bash
+python -m venv venv
+venv\Scripts\activate            # Windows  (source venv/bin/activate elsewhere)
 pip install -r requirements.txt
-uvicorn agent2.main:app --port 8001 --reload
+python -m uvicorn agent2.main:app --port 8001 --reload
 ```
+
+The agent won't start without `AGENT_NAME`, `PEER_AGENTS`, `AUTH_SECRET` and
+`AGENT_SHARED_KEY` (see step 4), or with an installed `kqml-messaging` older than 2.3.0.
+`SETUP.txt` has the same steps in more detail for Windows, plus troubleshooting.
+
+**Docker.** The `Dockerfile` builds the agent on port 8001 and runs it as a non-root user.
+It is built and run by `docker-compose.yml` in the separate **kqml-deploy** folder. Settings
+and secrets come from that folder's `.env`, never from the image, and `/app/var` (login
+accounts, via `USERS_FILE`) is a volume so accounts survive a rebuild.
 
 ### 4. Login
 
@@ -348,6 +412,7 @@ Accounts are kept in `config/users.yaml` as bcrypt hashes (git-ignored; see
 | `POST /auth/logout` | nothing; clears the cookie |
 | `GET /auth/me` | session |
 | `POST /query`, `GET /llms` | session, else 401 |
+| `GET /evaluator/status`, `POST /evaluator/start` | session, else 401 |
 | `POST /kqml/receive` | `X-Agent-Key`, else 401 |
 | `GET /health` | nothing |
 
@@ -387,6 +452,14 @@ returns a KQML `tell`.
  "models": [{"id": "gpt-4o-mini", "label": "GPT-4o mini", "provider": "openai", "available": true}, …]}
 ```
 
+### `GET /evaluator/status`, `POST /evaluator/start`
+
+Used by the workbench's Evaluation tab. `status` reports whether the evaluator (the folder
+named by `evaluator.module` in `config/settings.yaml`) is installed in this repository and
+whether it's running. `start` launches it as a separate, detached process, so it keeps
+running when this agent reloads. On an agent whose repository has no evaluator folder,
+`status` returns `"installed": false` and the workbench hides the button.
+
 ### `GET /health`
 
 ```json
@@ -412,9 +485,17 @@ returns a KQML `tell`.
 
 ## Developer tools
 
-Every request also writes a full step-by-step trace — including the exact KQML `ask`/`tell`
-JSON exchanged — to `logs/evaluation_metrics.log` (a new file each day, deleted after `logs.keep_days` days, config/settings.yaml), useful for debugging exactly what a peer was
-asked and what it answered.
+Every request also writes a full step-by-step trace, including the exact KQML `ask`/`tell`
+JSON exchanged, to `logs/evaluation_metrics.log`. This is useful for debugging exactly what a
+peer was asked and what it answered. A new file starts each day, and files older than
+`logs.keep_days` (`config/settings.yaml`) are deleted automatically. The evaluator's own
+`evaluator.log` goes to the same folder.
+
+For measurements, send `"trace": true` with a `/query` request. The response then includes
+every LLM call (stage, model, input/output tokens, milliseconds), every SQL attempt (whether
+it passed `validate_sql()`, whether it ran, and the error if not), and the KQML round trips.
+A peer answering a KQML ask reports its own token use back in its `tell`, so the totals
+cover both agents.
 
 ---
 
@@ -423,11 +504,14 @@ asked and what it answered.
 | Package | Purpose |
 |---|---|
 | `fastapi` | REST API framework |
-| `uvicorn` | ASGI server |
+| `uvicorn[standard]` | ASGI server |
 | `sqlalchemy` | SQL toolkit — every statement still runs through bound parameters |
 | `psycopg2-binary` | PostgreSQL driver |
-| `httpx` | HTTP client for KQML inter-agent calls |
-| `openai` | LLM calls for classification, extraction, and SQL generation |
+| `httpx` | HTTP client for KQML inter-agent calls and the openweight-llm service |
+| `openai` | OpenAI models (GPT-4o mini, GPT-4, GPT-4o) |
+| `anthropic` | Claude models |
+| `bcrypt` | Password hashes for the login accounts |
+| `PyJWT` | Signed session cookie shared by both agents |
 | `sqlglot` | Real SQL parser — powers `validate_sql()`'s injection-safety checks |
 | `pyyaml` | Reads `config/schema/*.yaml` and `config/prompts/*.yaml` |
 | `python-dotenv` | `.env` file loading |
