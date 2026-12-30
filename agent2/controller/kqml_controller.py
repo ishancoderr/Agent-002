@@ -33,6 +33,7 @@ SEPARATOR = "_" * 60
 
 
 class KQMLMessage(BaseModel):
+    performative: str = "ask"                          # older messages may leave it out
     sender:      str
     receiver:    str
     reply_with:  Optional[str] = None
@@ -63,7 +64,7 @@ def _receive(msg: KQMLMessage) -> Dict[str, Any]:
     log.info("                       START")
     log.info("       Incoming KQML request received by %s", AGENT_NAME)
     log.info(SEPARATOR)
-    log.info("KQML   │ From: %s  req=%s", msg.sender, msg.reply_with)
+    log.info("KQML   │ From: %s  performative=%s  req=%s", msg.sender, msg.performative, msg.reply_with)
 
     raw_data_slots     = msg.content.get("missing_slots", [])
     raw_geometry_slots = msg.content.get("missing_geometries", [])

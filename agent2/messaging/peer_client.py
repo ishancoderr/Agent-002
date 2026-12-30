@@ -2,14 +2,15 @@
 The last step of the pipeline: ask the other agent for what this one lacks.
 
 PeerClient is the single place that knows how to reach the peer. Everything it
-sends is a KQML message built by the shared library, and the three kinds of ask
-correspond to the three things that can be missing:
+sends is a KQML message built by the shared library, and the three kinds of
+message correspond to the three things that can be missing:
 
-    demographics    :missing-slots      values this agent does not hold
-    geometry        :missing-geometries shapes this agent cannot supply
-    spatial query   :spatial-query      a constructed zone the peer must test
-                                        against its own catalogue, used only
-                                        when the targets cannot be named
+    demographics    ask      :missing-slots      values this agent does not hold
+    geometry        ask      :missing-geometries shapes this agent cannot supply
+    spatial query   achieve  :spatial-query      a constructed zone the peer must
+                                                 test against its own catalogue,
+                                                 used only when the targets
+                                                 cannot be named
 
 The first two name what they want. The third cannot — the cities that satisfy
 it are the answer, not the input — which is why a shape, rather than a name,
@@ -153,7 +154,7 @@ class PeerClient:
             topic="Within", geometry=wkt, target_entity=target_entity,
             srid=srid, exclude=exclude,
         )
-        message = MessageFactory.ask_spatial_query(
+        message = MessageFactory.achieve(
             sender=self.sender, receiver=self.name, spatial_query=spatial_query
         )
         ask_payload = JSONSerializer.to_dict(message)

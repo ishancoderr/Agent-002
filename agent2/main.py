@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import OperationalError
 
 from .auth import router as auth_router
 from .controller import query_router, kqml_router
+from .database import engine
 from .evaluation.evaluator_launcher import router as evaluator_router
 from .messaging.agent_registry import AGENT_NAME
 
@@ -32,10 +35,20 @@ app.include_router(query_router)
 app.include_router(kqml_router)
 app.include_router(evaluator_router)
 
+
+@app.exception_handler(OperationalError)
+def database_error(request: Request, exc: OperationalError) -> JSONResponse:
+    """Say that the database is the problem, instead of a bare 500."""
+    log.error("Database error on %s: %s", request.url.path, exc.orig)
+    return JSONResponse(status_code=503, content={"detail": (
+        f"{AGENT_NAME} could not use its database at "
+        f"{engine.url.host}:{engine.url.port}/{engine.url.database} — check that "
+        f"PostgreSQL is running and the DB_* values in the agent's .env")})
+
 # The minimum version of the shared KQML library this agent's code needs.
 # Raise it whenever this agent starts using something the library only gained
 # in a newer release.
-REQUIRED_KQML_VERSION = "2.3.0"
+REQUIRED_KQML_VERSION = "2.4.0"
 
 
 def _as_numbers(version: str) -> tuple:

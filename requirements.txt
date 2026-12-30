@@ -11,6 +11,6 @@ bcrypt>=4.1
 PyJWT>=2.8
 PyYAML>=6.0
 sqlglot>=30.0
-# needs >= 2.3.0. A direct URL cannot carry a version specifier (PEP 508),
+# needs >= 2.4.0. A direct URL cannot carry a version specifier (PEP 508),
 # so the minimum is enforced at startup instead - see main.py's _check_library_version.
 kqml-messaging @ git+https://github.com/ishancoderr/kqml-geo.git
